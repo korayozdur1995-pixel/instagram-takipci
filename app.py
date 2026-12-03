@@ -1,22 +1,28 @@
 import hmac
 import os
-import threading
 
-from flask import Flask, Response, abort, redirect, render_template_string, request, url_for
+from flask import Flask, Response, abort, jsonify, redirect, render_template_string, request, url_for
 
 import db
-from check import check_profile
-from fetcher import parse_username
+from fetcher import _parse_count, parse_username
 
 app = Flask(__name__)
 db.init()
 
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 
 
 @app.before_request
 def auth():
-    if not APP_PASSWORD or request.path == "/health":
+    if request.path == "/health":
+        return
+    if request.path.startswith("/api/"):
+        given = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if not (INGEST_TOKEN and hmac.compare_digest(given, INGEST_TOKEN)):
+            return jsonify(error="yetkisiz"), 401
+        return
+    if not APP_PASSWORD:
         return
     a = request.authorization
     if not (a and hmac.compare_digest(a.password or "", APP_PASSWORD)):
@@ -105,7 +111,7 @@ INDEX = """
 <td class="num {{ 'up' if r.diff and r.diff>0 else 'down' if r.diff and r.diff<0 else 'muted' }}">{{ r.diff|signed }}</td>
 <td class="hide-sm muted">{{ r.last or 'henüz yok' }}{% if r.error %}<div class="err">{{ r.error }}</div>{% endif %}</td></tr>{% endfor %}
 </tbody></table>
-<form method="post" action="/check-all" style="margin-top:12px"><button class="ghost">Hepsini şimdi kontrol et</button></form>
+<p class="muted" style="margin:12px 0 0;font-size:13px">Sayılar her gün bu Mac'teki Chrome'dan okunup buraya gönderilir.</p>
 {% else %}<p class="muted">Henüz profil yok. Yukarıya bir Instagram linki yapıştırın.</p>{% endif %}
 </div>"""
 
@@ -113,8 +119,7 @@ DETAIL = """
 <div class="card"><div class="row" style="justify-content:space-between">
 <div><a href="https://www.instagram.com/{{ p.username }}/" target="_blank" rel="noopener">@{{ p.username }}</a>
 <div class="big">{{ cur|fmt }}</div><div class="muted">takipçi{% if total is not none %} · toplam değişim <span class="{{ 'up' if total>0 else 'down' if total<0 else '' }}">{{ total|signed }}</span>{% endif %}</div></div>
-<div class="row"><form method="post" action="/p/{{ p.id }}/check"><button>Şimdi kontrol et</button></form>
-<form method="post" action="/p/{{ p.id }}/delete" onsubmit="return confirm('Bu profil ve tüm geçmişi silinsin mi?')"><button class="ghost">Sil</button></form></div></div>
+<div class="row"><form method="post" action="/p/{{ p.id }}/delete" onsubmit="return confirm('Bu profil ve tüm geçmişi silinsin mi?')"><button class="ghost">Sil</button></form></div></div>
 {% if last_error %}<p class="err">Son deneme hatası: {{ last_error }}</p>{% endif %}
 </div>
 {% if chart %}<div class="card">{{ chart|safe }}</div>{% endif %}
@@ -156,8 +161,7 @@ def add_profile():
     if not db.q("SELECT id FROM profiles WHERE username=?", (u,), one=True):
         db.q("INSERT INTO profiles (username) VALUES (?)", (u,))
     p = db.q("SELECT id, username FROM profiles WHERE username=?", (u,), one=True)
-    r = check_profile(p)
-    msg = f"@{u} takibe alındı" + (f" — ilk kontrol hatası: {r['error']}" if "error" in r else "")
+    msg = f"@{u} takibe alındı — ilk sayı bir sonraki Chrome kontrolünde gelecek"
     return redirect(url_for("detail", pid=p["id"], msg=msg))
 
 
@@ -174,13 +178,6 @@ def detail(pid):
     )
 
 
-@app.post("/p/<int:pid>/check")
-def check_one(pid):
-    p = db.q("SELECT id, username FROM profiles WHERE id=?", (pid,), one=True) or abort(404)
-    r = check_profile(p)
-    return redirect(url_for("detail", pid=pid, msg=r.get("error") and f"Hata: {r['error']}" or "Güncellendi"))
-
-
 @app.post("/p/<int:pid>/delete")
 def delete(pid):
     db.q("DELETE FROM checks WHERE profile_id=?", (pid,))
@@ -188,11 +185,32 @@ def delete(pid):
     return redirect(url_for("index", msg="Silindi"))
 
 
-@app.post("/check-all")
-def check_all():
-    from check import run_all
-    threading.Thread(target=run_all, daemon=True).start()
-    return redirect(url_for("index", msg="Kontrol başlatıldı, birkaç saniye sonra sayfayı yenileyin."))
+# --- Chrome görevinin kullandığı API (Bearer INGEST_TOKEN) ---
+
+@app.get("/api/profiles")
+def api_profiles():
+    return jsonify(profiles=[p["username"] for p in db.q("SELECT username FROM profiles ORDER BY username")])
+
+
+@app.post("/api/checks")
+def api_checks():
+    data = request.get_json(silent=True) or {}
+    try:
+        u = parse_username(str(data.get("username", "")))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    p = db.q("SELECT id FROM profiles WHERE username=?", (u,), one=True)
+    if not p:
+        return jsonify(error="profil takipte değil"), 404
+    if data.get("error"):
+        db.q("INSERT INTO checks (profile_id, source, error) VALUES (?, 'chrome', ?)", (p["id"], str(data["error"])[:500]))
+        return jsonify(ok=True, username=u, error=data["error"])
+    try:
+        n = _parse_count(str(data.get("followers", "")))
+    except Exception:  # noqa: BLE001
+        return jsonify(error="followers sayı değil"), 400
+    db.q("INSERT INTO checks (profile_id, followers, source) VALUES (?, ?, 'chrome')", (p["id"], n))
+    return jsonify(ok=True, username=u, followers=n)
 
 
 if __name__ == "__main__":
